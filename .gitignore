@@ -1,0 +1,22 @@
+# secrets
+telegram.env
+.env
+*.env
+
+# virtualenvs
+pet-vocal-emotion/venv/
+venv/
+
+# runtime data
+audio_clips/
+
+# python
+__pycache__/
+*.pyc
+*.pyo
+
+# os
+.DS_Store
+
+# local tool state
+.claude/
