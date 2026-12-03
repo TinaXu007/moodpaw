@@ -1,196 +1,253 @@
+"""LifeTail AI server (evolved from the MoodPaw Flask server).
+
+XIAO mic -> HTTP upload -> queue -> [activity gate -> human-speech filter -> cat model]
+-> SQLite memory -> Telegram assistant.
+
+Run:
+    source pet-vocal-emotion/venv/bin/activate
+    python server.py                 # 0.0.0.0:8000
+    python server.py --no-telegram   # local testing without the bot
+
+Endpoints:
+    GET  /ping, /health, /events.html (live table)
+    POST /upload_audio, /analyze           legacy MoodPaw firmware (WAV or raw PCM body)
+    POST /api/v1/audio/upload              new firmware (X-Device-Id, X-Recording-Id, X-Timestamp, token)
+    POST /api/v1/devices/heartbeat
+    GET  /api/v1/pets, /api/v1/pets/<id>/{status,events,summary,profile,memories}
+"""
+import argparse
 import os
 import sys
-import threading
-import wave
-from collections import deque
+import time
+import uuid
 from datetime import datetime
+from html import escape
 from pathlib import Path
 
-import numpy as np
 from flask import Flask, jsonify, request
 
 _HERE = Path(__file__).resolve().parent
-_PVE = _HERE / "pet-vocal-emotion"
-sys.path.insert(0, str(_PVE))
+sys.path.insert(0, str(_HERE / "pet-vocal-emotion"))
+sys.path.insert(0, str(_HERE))
 
-from pet_emotion.human_filter import HumanSpeechFilter
-from pet_emotion.notify import TelegramNotifier, load_env_file
-from pet_emotion.pipeline import PetAnalyzer
+from pet_emotion.notify import load_env_file  # noqa: E402
 
-for _candidate in (_HERE / "telegram.env", _HERE / ".env", _PVE / ".env"):
+for _candidate in (_HERE / "telegram.env", _HERE / ".env", _HERE / "pet-vocal-emotion" / ".env"):
     if load_env_file(str(_candidate)):
         print(f"loaded env from {_candidate}")
         break
 
-app = Flask(__name__)
-SAVE_DIR = _HERE / "audio_clips"
-SAVE_DIR.mkdir(exist_ok=True)
-
-HUMAN_SPEECH_THRESHOLD = 0.5
-DEFAULT_SPECIES = os.environ.get("DEFAULT_SPECIES", "dog").lower()
-if DEFAULT_SPECIES not in ("dog", "cat"):
-    raise SystemExit(f"DEFAULT_SPECIES must be 'dog' or 'cat', got {DEFAULT_SPECIES!r}")
-
-EVENTS: deque = deque(maxlen=100)
-EVENTS_LOCK = threading.Lock()
-
-print("loading PetAnalyzer (emotion2vec + cat M5 + dog MLP)...")
-ANALYZER = PetAnalyzer(weights_dir=str(_PVE / "weights"))
-print("loading Silero VAD (human-speech filter)...")
-HUMAN_FILTER = HumanSpeechFilter()
-NOTIFIER = TelegramNotifier(EVENTS, EVENTS_LOCK)
-if NOTIFIER.enabled:
-    NOTIFIER.start_poll_loop()
-    NOTIFIER.send("🐾 Pet monitor server is up. Send /help for commands.")
-    print("telegram: enabled")
-else:
-    print("telegram: disabled (TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID not set)")
-print("models ready.")
+from lifetail.assistant import Assistant  # noqa: E402
+from lifetail.audio import AudioError, decode_upload, write_wav  # noqa: E402
+from lifetail.bot import TelegramBot  # noqa: E402
+from lifetail.config import Config  # noqa: E402
+from lifetail.db import Database  # noqa: E402
+from lifetail.tools import Tools  # noqa: E402
+from lifetail.worker import InferenceWorker, Pipeline  # noqa: E402
 
 
-def save_pcm_as_wav(raw_bytes: bytes, path: str, sample_rate: int, channels: int, bits_per_sample: int):
-    sampwidth = bits_per_sample // 8
-    with wave.open(path, "wb") as wf:
-        wf.setnchannels(channels)
-        wf.setsampwidth(sampwidth)
-        wf.setframerate(sample_rate)
-        wf.writeframes(raw_bytes)
-
-
-def pcm_to_float32(raw_bytes: bytes, bits_per_sample: int, channels: int) -> np.ndarray:
-    if bits_per_sample == 16:
-        audio = np.frombuffer(raw_bytes, dtype=np.int16).astype(np.float32) / 32768.0
-    elif bits_per_sample == 32:
-        audio = np.frombuffer(raw_bytes, dtype=np.int32).astype(np.float32) / 2147483648.0
-    elif bits_per_sample == 8:
-        audio = (np.frombuffer(raw_bytes, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
-    else:
-        raise ValueError(f"unsupported bits_per_sample: {bits_per_sample}")
-    if channels > 1:
-        audio = audio.reshape(-1, channels).mean(axis=1)
-    return audio
-
-
-@app.route("/ping", methods=["GET"])
-def ping():
-    return jsonify({"status": "ok"})
-
-
-@app.route("/upload_audio", methods=["POST"])
-def upload_audio():
-    raw = request.get_data()
-
-    sample_rate = int(request.headers.get("X-Sample-Rate", 16000))
-    bits_per_sample = int(request.headers.get("X-Bits-Per-Sample", 16))
-    channels = int(request.headers.get("X-Channels", 1))
-    audio_level = request.headers.get("X-Audio-Level", "unknown")
-    device = request.headers.get("X-Device", "unknown")
-
-    species = DEFAULT_SPECIES
-
-    now = datetime.now()
-    timestamp = now.strftime("%Y%m%d_%H%M%S_%f")
-    wav_name = f"{device}_{timestamp}.wav"
-    wav_path = str(SAVE_DIR / wav_name)
-
-    save_pcm_as_wav(raw, wav_path, sample_rate, channels, bits_per_sample)
-
-    print("Received audio clip")
-    print("device:", device)
-    print("audio_level:", audio_level)
-    print("bytes:", len(raw))
-    print("saved:", wav_path)
-    print("species:", species)
-
-    response = {
-        "received": True,
-        "saved_file": wav_name,
-        "bytes": len(raw),
-        "audio_level": audio_level,
-        "species": species,
-    }
-    event = {
-        "time": now.isoformat(timespec="seconds"),
-        "client": request.remote_addr,
-        "device": device,
-        "species": species,
-        "saved_file": wav_name,
-        "bytes": len(raw),
-    }
-
+def parse_ts(value) -> float:
+    if not value:
+        return time.time()
     try:
-        audio_f32 = pcm_to_float32(raw, bits_per_sample, channels)
-        speech_prob = HUMAN_FILTER.speech_probability(audio_f32, sample_rate)
+        v = float(value)
+        return v / 1000 if v > 1e11 else v  # accept ms
+    except ValueError:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
 
-        if speech_prob >= HUMAN_SPEECH_THRESHOLD:
-            verdict, detail = "HUMAN_SPEECH", f"rejected, speech_prob={speech_prob:.2f}"
-            print(f"verdict: {verdict} ({detail})")
-            event.update({
-                "verdict": verdict,
-                "verdict_detail": detail,
-                "speech_prob": round(speech_prob, 3),
-                "specific": None,
-                "specific_label": None,
-            })
-            with EVENTS_LOCK:
-                EVENTS.append(event)
-            response.update({
-                "verdict": verdict,
-                "verdict_detail": detail,
-                "speech_prob": round(speech_prob, 3),
-            })
-            return jsonify(response)
 
-        result = ANALYZER.analyze_file(wav_path, species=species)
-        verdict = result["verdict"]
-        detail = result["verdict_detail"]
-        arousal = float(result["arousal"])
+def create_app(cfg: Config, db: Database, worker: InferenceWorker, tools: Tools) -> Flask:
+    app = Flask(__name__)
+    app.config["MAX_CONTENT_LENGTH"] = cfg.max_upload_bytes
 
-        if species == "dog":
-            sound = result["dog_sound"]
-            specific_label = sound["label"].replace("dog_", "")
-        else:
-            sound = result["cat_emotion"]
-            specific_label = sound["label"]
-        raw_label = sound["label"]
-        specific_conf = float(sound["confidence"])
-        specific = f"{raw_label} ({specific_conf:.2f})"
+    def accept_upload(raw: bytes, device_id: str, recording_id: str, ts: float, source: str,
+                      sr_hdr: int, bits: int, ch: int, firmware=None):
+        if db.recording_exists(recording_id):
+            return {"accepted": True, "duplicate": True, "recording_id": recording_id}, 200
+        try:
+            audio, sr = decode_upload(raw, sr_hdr, bits, ch)
+        except AudioError as e:
+            return {"accepted": False, "error": str(e)}, 400
+        dur = len(audio) / sr
+        if dur < 0.2 or dur > cfg.max_duration_s:
+            return {"accepted": False, "error": f"duration {dur:.1f}s out of range"}, 400
+        path = cfg.audio_dir / f"{recording_id}.wav"
+        write_wav(path, audio, sr)
+        db.touch_device(device_id, cfg.pet_id, upload=True, ip=request.remote_addr, firmware=firmware)
+        if not db.add_recording(recording_id=recording_id, device_id=device_id, pet_id=cfg.pet_id, ts=ts,
+                                duration_s=round(dur, 2), sample_rate=sr, audio_path=str(path), source=source):
+            return {"accepted": True, "duplicate": True, "recording_id": recording_id}, 200
+        queued = worker.submit(recording_id)
+        print(f"[upload] {device_id} {recording_id} {dur:.1f}s @ {sr} Hz queued={queued}", flush=True)
+        return {"accepted": True, "duplicate": False, "recording_id": recording_id, "queued": queued}, 202
 
-        print(f"verdict: {verdict} ({detail})")
-        print(f"specific: {specific}")
-        print(f"arousal: {arousal:.3f}")
+    def maybe_wait(resp: dict) -> dict:
+        """?wait=1 blocks until inference finishes (handy for tests and the replay script)."""
+        if request.args.get("wait") != "1" or not resp.get("accepted"):
+            return resp
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            with db.connect() as c:
+                r = c.execute("SELECT * FROM observations WHERE recording_id=?", (resp["recording_id"],)).fetchone()
+            if r:
+                o = dict(r)
+                o.pop("per_class", None)
+                resp["observation"] = o
+                break
+            time.sleep(0.2)
+        return resp
 
-        event.update({
-            "verdict": verdict,
-            "verdict_detail": detail,
-            "arousal": round(arousal, 3),
-            "specific": specific,
-            "specific_label": specific_label,
-            "specific_confidence": round(specific_conf, 3),
-            "speech_prob": round(speech_prob, 3),
-        })
-        with EVENTS_LOCK:
-            EVENTS.append(event)
-        NOTIFIER.maybe_notify(event)
+    def device_auth_ok() -> bool:
+        return not cfg.device_token or request.headers.get("X-Device-Token") == cfg.device_token
 
-        response.update({
-            "verdict": verdict,
-            "verdict_detail": detail,
-            "arousal": round(arousal, 3),
-            "specific": specific,
-            "specific_label": specific_label,
-            "specific_confidence": round(specific_conf, 3),
-            "speech_prob": round(speech_prob, 3),
-        })
-    except Exception as e:
-        print(f"classification error: {e}")
-        event.update({"verdict": "ERROR", "verdict_detail": str(e)})
-        with EVENTS_LOCK:
-            EVENTS.append(event)
-        response.update({"verdict": "ERROR", "verdict_detail": str(e)})
+    @app.get("/ping")
+    def ping():
+        return jsonify({"status": "ok"})
 
-    return jsonify(response)
+    @app.get("/health")
+    def health():
+        return jsonify(tools.get_device_status())
+
+    @app.post("/upload_audio")
+    @app.post("/analyze")
+    def legacy_upload():
+        if not cfg.allow_legacy_upload:
+            return jsonify({"accepted": False, "error": "legacy upload disabled"}), 403
+        h = request.headers
+        resp, code = accept_upload(
+            request.get_data(), h.get("X-Device", "xiao_legacy"), f"rec_{uuid.uuid4().hex[:12]}",
+            time.time(), "live", int(h.get("X-Sample-Rate", 16000)), int(h.get("X-Bits-Per-Sample", 16)),
+            int(h.get("X-Channels", 1)))
+        return jsonify(maybe_wait(resp)), code
+
+    @app.post("/api/v1/audio/upload")
+    def upload_v1():
+        if not device_auth_ok():
+            return jsonify({"accepted": False, "error": "unauthorized device"}), 401
+        h = request.headers
+        device_id = h.get("X-Device-Id") or request.form.get("device_id")
+        recording_id = h.get("X-Recording-Id") or request.form.get("recording_id")
+        if not device_id or not recording_id:
+            return jsonify({"accepted": False, "error": "X-Device-Id and X-Recording-Id are required"}), 400
+        raw = request.files["audio"].read() if "audio" in request.files else request.get_data()
+        source = h.get("X-Source", "live") if h.get("X-Source") in ("live", "replay") else "live"
+        resp, code = accept_upload(
+            raw, device_id, recording_id, parse_ts(h.get("X-Timestamp")), source,
+            int(h.get("X-Sample-Rate", 16000)), int(h.get("X-Bits-Per-Sample", 16)), int(h.get("X-Channels", 1)),
+            firmware=h.get("X-Firmware"))
+        return jsonify(maybe_wait(resp)), code
+
+    @app.post("/api/v1/devices/heartbeat")
+    def heartbeat():
+        if not device_auth_ok():
+            return jsonify({"ok": False, "error": "unauthorized device"}), 401
+        j = request.get_json(silent=True) or {}
+        device_id = j.get("device_id") or request.headers.get("X-Device-Id")
+        if not device_id:
+            return jsonify({"ok": False, "error": "device_id required"}), 400
+        db.touch_device(device_id, cfg.pet_id, heartbeat=True, ip=request.remote_addr,
+                        firmware=j.get("firmware"), rssi=j.get("rssi"), pending=j.get("pending_uploads"))
+        return jsonify({"ok": True, "server_time": time.time()})
+
+    def _pet_or_404(pet_id):
+        return pet_id == cfg.pet_id
+
+    @app.get("/api/v1/pets")
+    def pets():
+        return jsonify(db.list_pets())
+
+    @app.get("/api/v1/pets/<pet_id>/status")
+    def pet_status(pet_id):
+        if not _pet_or_404(pet_id):
+            return jsonify({"error": "unknown pet"}), 404
+        return jsonify(tools.get_pet_status(pet_id))
+
+    @app.get("/api/v1/pets/<pet_id>/events")
+    def pet_events(pet_id):
+        if not _pet_or_404(pet_id):
+            return jsonify({"error": "unknown pet"}), 404
+        limit = min(int(request.args.get("limit", 50)), 500)
+        return jsonify(tools.get_recent_events(pet_id, limit))
+
+    @app.get("/api/v1/pets/<pet_id>/summary")
+    def pet_summary(pet_id):
+        if not _pet_or_404(pet_id):
+            return jsonify({"error": "unknown pet"}), 404
+        return jsonify({"today": tools.get_daily_summary(pet_id), "week": tools.get_weekly_summary(pet_id),
+                        "compare": tools.compare_behavior(pet_id)})
+
+    @app.get("/api/v1/pets/<pet_id>/profile")
+    def pet_profile(pet_id):
+        if not _pet_or_404(pet_id):
+            return jsonify({"error": "unknown pet"}), 404
+        return jsonify(tools.get_digital_twin(pet_id))
+
+    @app.get("/api/v1/pets/<pet_id>/memories")
+    def pet_memories(pet_id):
+        if not _pet_or_404(pet_id):
+            return jsonify({"error": "unknown pet"}), 404
+        return jsonify([o for o in tools.get_recent_events(pet_id, 200) if o.get("audio_path")][:50])
+
+    @app.get("/events.html")
+    def events_html():
+        rows = db.observations(cfg.pet_id, kinds=None, limit=40)
+        color = {"possible_distress": "#ffd9d9", "calm": "#dcf5dc", "other": "#eef", "unknown": "#f4f4f4"}
+        def cell(v):
+            return "" if v is None else escape(str(v))
+
+        trs = "".join(
+            f"<tr style='background:{color.get(o['affect'], '#fff')}'>"
+            f"<td>{datetime.fromtimestamp(o['ts']):%m-%d %H:%M:%S}</td><td>{cell(o.get('device_id'))}</td>"
+            f"<td>{o['kind']}</td><td>{cell(o.get('model_label'))}</td><td>{cell(o.get('model_confidence'))}</td>"
+            f"<td>{o['affect']}</td><td>{cell(o.get('peak_dbfs'))}</td><td>{cell(o.get('speech_prob'))}</td>"
+            f"<td>{cell(o.get('source'))}</td></tr>" for o in rows)
+        return (f"<html><head><meta http-equiv='refresh' content='3'><title>LifeTail live</title>"
+                "<style>body{font-family:-apple-system,sans-serif;margin:24px}td,th{padding:4px 10px;"
+                "text-align:left;font-size:14px}</style></head><body>"
+                f"<h2>LifeTail AI — live observations ({escape(cfg.pet_name)})</h2>"
+                "<table><tr><th>time</th><th>device</th><th>kind</th><th>model label</th><th>conf</th>"
+                f"<th>estimate</th><th>peak dBFS</th><th>speech</th><th>source</th></tr>{trs}</table></body></html>")
+
+    return app
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("--no-telegram", action="store_true")
+    args = ap.parse_args()
+    if args.no_telegram:
+        os.environ["LIFETAIL_TELEGRAM"] = "0"
+
+    cfg = Config()
+    cfg.ensure_dirs()
+    db = Database(cfg.db_path)
+    db.ensure_pet(cfg.pet_id, cfg.pet_name, cfg.species)
+
+    print("loading PetAnalyzer (emotion2vec + cat M5)...", flush=True)
+    from pet_emotion.human_filter import HumanSpeechFilter
+    from pet_emotion.pipeline import PetAnalyzer
+    analyzer = PetAnalyzer(weights_dir=str(_HERE / "pet-vocal-emotion" / "weights"))
+    print("loading Silero VAD (human-speech filter)...", flush=True)
+    speech = HumanSpeechFilter()
+    speech._ensure_loaded()
+
+    started = time.time()
+    pipeline = Pipeline(cfg, db, analyzer, speech)
+    worker = InferenceWorker(pipeline)
+    tools = Tools(cfg, db, worker, started_at=started, model_ready=True)
+    assistant = Assistant(tools)
+    bot = TelegramBot(cfg, db, assistant)
+    worker.on_observation = bot.on_observation
+    worker.start()
+    bot.start()
+    if bot.enabled:
+        bot.send(f"🐾 LifeTail AI is online and listening for {assistant.name}. Send /help.")
+
+    app = create_app(cfg, db, worker, tools)
+    print(f"ready on 0.0.0.0:{args.port}  (db: {cfg.db_path})", flush=True)
+    app.run(host="0.0.0.0", port=args.port, debug=False, use_reloader=False, threaded=True)
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=8000, debug=True, use_reloader=False)
+    main()

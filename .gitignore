@@ -20,3 +20,6 @@ __pycache__/
 
 # local tool state
 .claude/
+
+# LifeTail runtime data (SQLite + stored clips)
+data/
